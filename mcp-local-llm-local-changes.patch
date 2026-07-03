@@ -1,0 +1,501 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 74ede8b..41dd997 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -35,6 +35,7 @@ npm start           # node dist/index.js
+ | `LOCAL_LLM_MODEL` | `qwen2.5-coder:7b` | No |
+ | `LOCAL_LLM_MAX_TOKENS` | `2048` | No |
+ | `LOCAL_LLM_TEMPERATURE` | `0.7` | No |
++| `LOCAL_LLM_MAX_FILE_CHARS` | `80000` | No |
+ 
+ ## Tools (7)
+ 
+@@ -45,4 +46,5 @@ npm start           # node dist/index.js
+ - Uses `Server` class from MCP SDK (low-level API with `setRequestHandler`)
+ - OpenAI client with `apiKey: "not-needed"` for local inference
+ - Tool descriptions include `DELEGATION GUIDANCE` sections for Claude routing
++- Text tools (`summarize`/`classify`/`extract`/`transform`) accept `file_path` as an alternative to `text` — the server reads the file itself so large documents never pass through the caller's context; results then include source excerpts for spot-check verification
+ - Requires Ollama running locally (or any OpenAI-compatible backend)
+diff --git a/README.md b/README.md
+index 9858e99..0d5440d 100644
+--- a/README.md
++++ b/README.md
+@@ -69,7 +69,8 @@ In Claude Code, the `local_status` tool should show your Ollama connection and a
+ Summarize text using the local LLM.
+ 
+ **Parameters:**
+-- `text` (required): Text to summarize
++- `text`: Text to summarize (or use `file_path`)
++- `file_path`: Absolute path to a file to read as input — keeps large documents out of the caller's context
+ - `style`: `"brief"` | `"detailed"` | `"bullet_points"` | `"executive"`
+ - `max_length`: Approximate max words (default: 150)
+ - `focus`: Specific aspect to emphasize
+@@ -91,7 +92,8 @@ Generate initial drafts for refinement.
+ Classify text into categories.
+ 
+ **Parameters:**
+-- `text` (required): Text to classify
++- `text`: Text to classify (or use `file_path`)
++- `file_path`: Absolute path to a file to read as input
+ - `categories` (required): Array of possible categories
+ - `allow_multiple`: Allow multiple categories (default: false)
+ - `explain`: Include explanation (default: false)
+@@ -102,7 +104,8 @@ Classify text into categories.
+ Extract structured information from text.
+ 
+ **Parameters:**
+-- `text` (required): Text to extract from
++- `text`: Text to extract from (or use `file_path`)
++- `file_path`: Absolute path to a file to read as input
+ - `fields` (required): Array of fields to extract
+ - `output_format`: `"json"` | `"yaml"` | `"markdown_table"`
+ 
+@@ -112,7 +115,8 @@ Extract structured information from text.
+ Transform text according to instructions.
+ 
+ **Parameters:**
+-- `text` (required): Text to transform
++- `text`: Text to transform (or use `file_path`)
++- `file_path`: Absolute path to a file to read as input
+ - `instruction` (required): Transformation instructions
+ 
+ **Use for:** Formatting, style conversion, simple rewrites
+@@ -141,6 +145,9 @@ Environment variables (all optional — defaults work with a standard Ollama ins
+ | `LOCAL_LLM_MODEL` | `qwen2.5-coder:7b` | Model to use |
+ | `LOCAL_LLM_MAX_TOKENS` | `2048` | Default max tokens |
+ | `LOCAL_LLM_TEMPERATURE` | `0.7` | Default temperature |
++| `LOCAL_LLM_MAX_FILE_CHARS` | `80000` | Max characters read from a `file_path` input (longer files are truncated) |
++
++When input is provided via `file_path`, the result is appended with short source excerpts (start/middle/end) so the caller can spot-check the output without reading the original file.
+ 
+ ### Alternative: Docker Model Runner
+ 
+diff --git a/src/index.ts b/src/index.ts
+index 018b5c5..c06267c 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -8,6 +8,7 @@ import {
+   Tool,
+ } from "@modelcontextprotocol/sdk/types.js";
+ import OpenAI from "openai";
++import { readFileSync } from "node:fs";
+ 
+ // Configuration from environment
+ // Default to Ollama (11434) - change to 12434 for Docker Model Runner
+@@ -22,7 +23,104 @@ const client = new OpenAI({
+   apiKey: "not-needed", // Local model doesn't need auth
+ });
+ 
++// Ollama's OpenAI-compat endpoint cannot disable thinking models' reasoning
++// output, which leaves message.content empty. Talk to Ollama via its native
++// /api/chat with think:false; other backends keep the OpenAI-compat path.
++const USE_OLLAMA_NATIVE =
++  process.env.LOCAL_LLM_NATIVE !== "false" && BASE_URL.includes("11434");
++const OLLAMA_CHAT_URL = BASE_URL.replace(/\/v1\/?$/, "") + "/api/chat";
++
++type ChatMessage = { role: "system" | "user" | "assistant"; content: string };
++
++async function chatComplete(
++  messages: ChatMessage[],
++  maxTokens: number,
++  temperature: number
++): Promise<string | null> {
++  if (USE_OLLAMA_NATIVE) {
++    const res = await fetch(OLLAMA_CHAT_URL, {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({
++        model: DEFAULT_MODEL,
++        messages,
++        think: false,
++        stream: false,
++        options: { num_predict: maxTokens, temperature },
++      }),
++    });
++    if (!res.ok) {
++      throw new Error(`Ollama request failed: ${res.status} ${await res.text()}`);
++    }
++    const data = (await res.json()) as { message?: { content?: string } };
++    return data.message?.content || null;
++  }
++
++  const response = await client.chat.completions.create({
++    model: DEFAULT_MODEL,
++    messages,
++    max_tokens: maxTokens,
++    temperature,
++  });
++  return response.choices[0]?.message?.content || null;
++}
++
++// Reading from file_path keeps large documents out of the caller's context
++// window entirely - the caller sends a path and receives only the result.
++const MAX_FILE_CHARS = parseInt(process.env.LOCAL_LLM_MAX_FILE_CHARS || "80000");
++
++function resolveText(args: Record<string, unknown> | undefined): {
++  text: string;
++  fromFile: boolean;
++  truncated: boolean;
++} {
++  const filePath = args?.file_path as string | undefined;
++  if (filePath) {
++    let text = readFileSync(filePath, "utf8");
++    const truncated = text.length > MAX_FILE_CHARS;
++    if (truncated) text = text.slice(0, MAX_FILE_CHARS);
++    return { text, fromFile: true, truncated };
++  }
++  const text = args?.text as string | undefined;
++  if (!text) {
++    throw new Error("Provide either 'text' or 'file_path'");
++  }
++  return { text, fromFile: false, truncated: false };
++}
++
++// When input came from a file the caller never saw the source, so return
++// short excerpts (start/middle/end) it can spot-check the result against.
++function spotCheckSample(text: string): string {
++  const grab = (start: number) =>
++    text.slice(start, start + 200).replace(/\s+/g, " ").trim();
++  const parts = [`[start] ${grab(0)}`];
++  if (text.length > 1000) {
++    parts.push(`[middle] ${grab(Math.floor(text.length / 2))}`);
++  }
++  if (text.length > 2000) {
++    parts.push(`[end] ${grab(text.length - 200)}`);
++  }
++  return parts.join("\n");
++}
++
++function annotateFileResult(
++  result: string,
++  source: { text: string; fromFile: boolean; truncated: boolean }
++): string {
++  if (!source.fromFile) return result;
++  const truncNote = source.truncated
++    ? `\nNOTE: source file exceeded ${MAX_FILE_CHARS} chars and was truncated before processing.`
++    : "";
++  return `${result}\n\n--- source excerpts for spot-check verification (${source.text.length.toLocaleString()} chars read) ---\n${spotCheckSample(source.text)}${truncNote}`;
++}
++
+ // Tool definitions
++const FILE_PATH_SCHEMA = {
++  type: "string",
++  description:
++    "Absolute path to a file to read as input, instead of 'text'. Prefer this for content that lives in a file - it avoids copying the document through the conversation.",
++};
++
+ const tools: Tool[] = [
+   {
+     name: "local_summarize",
+@@ -34,8 +132,9 @@ DELEGATION GUIDANCE: Use this when you need to summarize content that doesn't re
+       properties: {
+         text: {
+           type: "string",
+-          description: "The text to summarize",
++          description: "The text to summarize (or use file_path instead)",
+         },
++        file_path: FILE_PATH_SCHEMA,
+         style: {
+           type: "string",
+           enum: ["brief", "detailed", "bullet_points", "executive"],
+@@ -50,7 +149,7 @@ DELEGATION GUIDANCE: Use this when you need to summarize content that doesn't re
+           description: "Optional focus area - what aspects to emphasize",
+         },
+       },
+-      required: ["text"],
++      required: [],
+     },
+   },
+   {
+@@ -91,8 +190,9 @@ DELEGATION GUIDANCE: Use for sorting, tagging, organizing content. Good for batc
+       properties: {
+         text: {
+           type: "string",
+-          description: "The text to classify",
++          description: "The text to classify (or use file_path instead)",
+         },
++        file_path: FILE_PATH_SCHEMA,
+         categories: {
+           type: "array",
+           items: { type: "string" },
+@@ -107,7 +207,7 @@ DELEGATION GUIDANCE: Use for sorting, tagging, organizing content. Good for batc
+           description: "Include brief explanation for classification (default: false)",
+         },
+       },
+-      required: ["text", "categories"],
++      required: ["categories"],
+     },
+   },
+   {
+@@ -120,8 +220,9 @@ DELEGATION GUIDANCE: Use for parsing documents, extracting specific fields, conv
+       properties: {
+         text: {
+           type: "string",
+-          description: "The text to extract from",
++          description: "The text to extract from (or use file_path instead)",
+         },
++        file_path: FILE_PATH_SCHEMA,
+         fields: {
+           type: "array",
+           items: { type: "string" },
+@@ -133,7 +234,7 @@ DELEGATION GUIDANCE: Use for parsing documents, extracting specific fields, conv
+           description: "Output format (default: json)",
+         },
+       },
+-      required: ["text", "fields"],
++      required: ["fields"],
+     },
+   },
+   {
+@@ -146,14 +247,15 @@ DELEGATION GUIDANCE: Use for formatting changes, style conversions, simple rewri
+       properties: {
+         text: {
+           type: "string",
+-          description: "The text to transform",
++          description: "The text to transform (or use file_path instead)",
+         },
++        file_path: FILE_PATH_SCHEMA,
+         instruction: {
+           type: "string",
+           description: "How to transform the text (e.g., 'convert to bullet points', 'make more concise', 'add markdown formatting')",
+         },
+       },
+-      required: ["text", "instruction"],
++      required: ["instruction"],
+     },
+   },
+   {
+@@ -211,23 +313,24 @@ async function summarize(
+ 
+   const focusInstruction = focus ? `\nFocus especially on: ${focus}` : "";
+ 
+-  const response = await client.chat.completions.create({
+-    model: DEFAULT_MODEL,
+-    messages: [
++  const content = await chatComplete(
++    [
+       {
+         role: "system",
+-        content: `You are a precise summarization assistant. ${styleInstructions[style] || styleInstructions.brief}${focusInstruction}`,
++        content: `You are a precise summarization assistant. ${styleInstructions[style] || styleInstructions.brief}${focusInstruction} Write in the same language as the input text. Use plain text and standard Markdown only; never use LaTeX notation.`,
+       },
+       {
+         role: "user",
+         content: `Summarize the following text:\n\n${text}`,
+       },
+     ],
+-    max_tokens: Math.min(maxLength * 2, DEFAULT_MAX_TOKENS),
+-    temperature: 0.3,
+-  });
++    // CJK text runs 3-4+ tokens per word, so a tight words*2 cap truncates
++    // mid-sentence; keep a generous floor and let maxLength steer via prompt.
++    Math.min(Math.max(maxLength * 6, 1024), DEFAULT_MAX_TOKENS),
++    0.3
++  );
+ 
+-  return response.choices[0]?.message?.content || "Summary generation failed";
++  return content || "Summary generation failed";
+ }
+ 
+ async function draft(
+@@ -239,9 +342,8 @@ async function draft(
+   const formatInstruction = format ? `Format: ${format}` : "";
+   const toneInstruction = tone ? `Tone: ${tone}` : "";
+ 
+-  const response = await client.chat.completions.create({
+-    model: DEFAULT_MODEL,
+-    messages: [
++  const content = await chatComplete(
++    [
+       {
+         role: "system",
+         content: `You are a drafting assistant. Generate initial drafts that can be refined later. ${formatInstruction} ${toneInstruction}`.trim(),
+@@ -251,11 +353,11 @@ async function draft(
+         content: `Task: ${task}\n\nContext:\n${context}\n\nGenerate a draft:`,
+       },
+     ],
+-    max_tokens: DEFAULT_MAX_TOKENS,
+-    temperature: 0.7,
+-  });
++    DEFAULT_MAX_TOKENS,
++    0.7
++  );
+ 
+-  return response.choices[0]?.message?.content || "Draft generation failed";
++  return content || "Draft generation failed";
+ }
+ 
+ async function classify(
+@@ -272,9 +374,8 @@ async function classify(
+     ? "Provide a brief explanation for your classification."
+     : "Only output the category name(s), nothing else.";
+ 
+-  const response = await client.chat.completions.create({
+-    model: DEFAULT_MODEL,
+-    messages: [
++  const content = await chatComplete(
++    [
+       {
+         role: "system",
+         content: `You are a classification assistant. Classify text into one of these categories: ${categories.join(", ")}. ${multipleInstruction} ${explainInstruction}`,
+@@ -284,11 +385,11 @@ async function classify(
+         content: `Classify this text:\n\n${text}`,
+       },
+     ],
+-    max_tokens: explain ? 200 : 50,
+-    temperature: 0.1,
+-  });
++    explain ? 200 : 50,
++    0.1
++  );
+ 
+-  return response.choices[0]?.message?.content || "Classification failed";
++  return content || "Classification failed";
+ }
+ 
+ async function extract(
+@@ -302,9 +403,8 @@ async function extract(
+     markdown_table: "Output as a markdown table.",
+   };
+ 
+-  const response = await client.chat.completions.create({
+-    model: DEFAULT_MODEL,
+-    messages: [
++  const content = await chatComplete(
++    [
+       {
+         role: "system",
+         content: `You are a data extraction assistant. Extract the following fields from text: ${fields.join(", ")}. ${formatInstructions[outputFormat] || formatInstructions.json} If a field is not found, use null or "not found".`,
+@@ -314,17 +414,16 @@ async function extract(
+         content: `Extract information from this text:\n\n${text}`,
+       },
+     ],
+-    max_tokens: DEFAULT_MAX_TOKENS,
+-    temperature: 0.1,
+-  });
++    DEFAULT_MAX_TOKENS,
++    0.1
++  );
+ 
+-  return response.choices[0]?.message?.content || "Extraction failed";
++  return content || "Extraction failed";
+ }
+ 
+ async function transform(text: string, instruction: string): Promise<string> {
+-  const response = await client.chat.completions.create({
+-    model: DEFAULT_MODEL,
+-    messages: [
++  const content = await chatComplete(
++    [
+       {
+         role: "system",
+         content: "You are a text transformation assistant. Apply the requested transformation precisely.",
+@@ -334,11 +433,11 @@ async function transform(text: string, instruction: string): Promise<string> {
+         content: `Instruction: ${instruction}\n\nText to transform:\n${text}`,
+       },
+     ],
+-    max_tokens: DEFAULT_MAX_TOKENS,
+-    temperature: 0.3,
+-  });
++    DEFAULT_MAX_TOKENS,
++    0.3
++  );
+ 
+-  return response.choices[0]?.message?.content || "Transformation failed";
++  return content || "Transformation failed";
+ }
+ 
+ async function complete(
+@@ -347,21 +446,20 @@ async function complete(
+   maxTokens?: number,
+   temperature?: number
+ ): Promise<string> {
+-  const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [];
++  const messages: ChatMessage[] = [];
+ 
+   if (system) {
+     messages.push({ role: "system", content: system });
+   }
+   messages.push({ role: "user", content: prompt });
+ 
+-  const response = await client.chat.completions.create({
+-    model: DEFAULT_MODEL,
++  const content = await chatComplete(
+     messages,
+-    max_tokens: maxTokens || DEFAULT_MAX_TOKENS,
+-    temperature: temperature ?? DEFAULT_TEMPERATURE,
+-  });
++    maxTokens || DEFAULT_MAX_TOKENS,
++    temperature ?? DEFAULT_TEMPERATURE
++  );
+ 
+-  return response.choices[0]?.message?.content || "Completion failed";
++  return content || "Completion failed";
+ }
+ 
+ async function getStatus(): Promise<string> {
+@@ -426,14 +524,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
+     let result: string;
+ 
+     switch (name) {
+-      case "local_summarize":
++      case "local_summarize": {
++        const source = resolveText(args);
+         result = await summarize(
+-          args?.text as string,
++          source.text,
+           args?.style as string,
+           args?.max_length as number,
+           args?.focus as string
+         );
++        result = annotateFileResult(result, source);
+         break;
++      }
+ 
+       case "local_draft":
+         result = await draft(
+@@ -444,29 +545,35 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
+         );
+         break;
+ 
+-      case "local_classify":
++      case "local_classify": {
++        const source = resolveText(args);
+         result = await classify(
+-          args?.text as string,
++          source.text,
+           args?.categories as string[],
+           args?.allow_multiple as boolean,
+           args?.explain as boolean
+         );
++        result = annotateFileResult(result, source);
+         break;
++      }
+ 
+-      case "local_extract":
++      case "local_extract": {
++        const source = resolveText(args);
+         result = await extract(
+-          args?.text as string,
++          source.text,
+           args?.fields as string[],
+           args?.output_format as string
+         );
++        result = annotateFileResult(result, source);
+         break;
++      }
+ 
+-      case "local_transform":
+-        result = await transform(
+-          args?.text as string,
+-          args?.instruction as string
+-        );
++      case "local_transform": {
++        const source = resolveText(args);
++        result = await transform(source.text, args?.instruction as string);
++        result = annotateFileResult(result, source);
+         break;
++      }
+ 
+       case "local_complete":
+         result = await complete(

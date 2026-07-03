@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "local-llm": {
+      "command": "node",
+      "args": ["D:\\claude\\mcp-local-llm\\dist\\index.js"],
+      "env": {
+        "LOCAL_LLM_MODEL": "gemma4:e4b-32k",
+        "LOCAL_LLM_MAX_TOKENS": "4096"
+      }
+    }
+  }
+}
